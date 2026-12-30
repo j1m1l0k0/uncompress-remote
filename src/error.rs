@@ -40,6 +40,9 @@ pub enum Error {
 
     #[error("unsupported archive format: {0}")]
     UnsupportedFormat(String),
+
+    #[error("auto-update failed: {0}")]
+    Update(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

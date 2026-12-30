@@ -166,9 +166,10 @@ pub async fn try_download_directory(
         ensure_no_symlink_components(&extract_opts.output_dir, &rel)?;
 
         let mut force_overwrite = extract_opts.overwrite;
-        if destination.exists() && !extract_opts.overwrite {
+        if tokio::fs::symlink_metadata(&destination).await.is_ok() && !extract_opts.overwrite {
             // Só reaproveita um arquivo já presente se o SHA-256 bater com o manifesto.
-            if sha256_file(&destination).await? == entry.sha256 {
+            // Divergência (ou arquivo ilegível) => sobrescreve, sem parar o processo.
+            if existing_file_matches(&destination, &entry.sha256).await {
                 report.files_skipped += 1;
                 done_bytes = done_bytes.saturating_add(entry.size);
                 ex_obs.on_member_done(index, &entry.path, entry.size, true);
@@ -363,11 +364,75 @@ async fn probe_range(client: &Client, url: &str, headers: &HeaderMap, timeout: D
     )
 }
 
+/// Um arquivo já presente no destino só é reaproveitado se o SHA-256 bater com
+/// o manifesto. Qualquer divergência — inclusive I/O ao lê-lo — significa
+/// "sobrescrever", nunca um erro que interrompa o download do restante.
+async fn existing_file_matches(destination: &Path, expected_sha: &str) -> bool {
+    match sha256_file(destination).await {
+        Ok(digest) => digest.eq_ignore_ascii_case(expected_sha),
+        Err(_) => false,
+    }
+}
+
+/// Número máximo de tentativas limpas quando o conteúdo baixado não bate com
+/// o SHA-256 do manifesto (protege contra dados corrompidos em cache/rede sem
+/// abortar o processo na primeira divergência).
+const MAX_CLEAN_ATTEMPTS: u32 = 2;
+
 /// Baixa `entry` gravando direto em `destination` (sem cache nem arquivos
 /// temporários), com chunks paralelos escritos em seus offsets exatos.
+/// Se o arquivo existente estiver corrompido ou o download divergir do hash,
+/// sobrescreve o arquivo limpo e tenta novamente antes de falhar.
 /// Devolve a quantidade de bytes transferidos pela rede nesta execução.
 #[allow(clippy::too_many_arguments)]
 async fn download_file_direct(
+    client: &Client,
+    url: &Url,
+    headers: &HeaderMap,
+    opts: &DownloadOptions,
+    entry: &ManifestEntry,
+    destination: &Path,
+    overwrite: bool,
+    observer: &FileObserver<'_>,
+    ranges_supported: &mut bool,
+) -> Result<u64> {
+    let mut last_err = None;
+    for attempt in 1..=MAX_CLEAN_ATTEMPTS {
+        match download_file_once(
+            client,
+            url,
+            headers,
+            opts,
+            entry,
+            destination,
+            overwrite || attempt > 1,
+            observer,
+            ranges_supported,
+        )
+        .await
+        {
+            Ok(bytes) => return Ok(bytes),
+            Err(err)
+                if attempt < MAX_CLEAN_ATTEMPTS
+                    && !observer.is_cancelled()
+                    && matches!(err, Error::DigestMismatch { .. } | Error::Io(_)) =>
+            {
+                observer.on_retry(&format!(
+                    "hash/E/S divergente em '{}'; sobrescrevendo limpo (tentativa {})",
+                    entry.path,
+                    attempt + 1
+                ));
+                let _ = tokio::fs::remove_file(destination).await;
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| Error::Protocol("tentativas esgotadas".into())))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_file_once(
     client: &Client,
     url: &Url,
     headers: &HeaderMap,
@@ -392,7 +457,7 @@ async fn download_file_direct(
         let file = tokio::fs::OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(overwrite || !destination.exists())
+            .truncate(overwrite || tokio::fs::symlink_metadata(destination).await.is_err())
             .open(destination)
             .await?;
         file.set_len(entry.size).await?;
@@ -496,8 +561,15 @@ async fn download_file_direct(
         if let Err(err) = result {
             return Err(err);
         }
-        let digest = sha256_file(destination).await?;
-        if digest != entry.sha256 {
+        let digest = match sha256_file(destination).await {
+            Ok(digest) => digest,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(destination).await;
+                return Err(err.into());
+            }
+        };
+        if !digest.eq_ignore_ascii_case(&entry.sha256) {
+            let _ = tokio::fs::remove_file(destination).await;
             return Err(Error::DigestMismatch {
                 expected: entry.sha256.clone(),
                 actual: digest,
@@ -623,17 +695,28 @@ async fn fetch_range_direct(
             }
         });
     }
+    let expected = end - start + 1;
     if let Some(cr) = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some((got_start, got_end, _)) = download::parse_content_range(cr) {
-            if got_start != start || got_end + 1 != end + 1 {
+        match download::parse_content_range(cr) {
+            Some((got_start, got_end, got_total))
+                if got_start == start
+                    && got_end == end
+                    && got_total.is_none_or(|t| t == total) => {}
+            _ => {
                 return Err(Error::Protocol(format!(
                     "Content-Range mismatch for bytes={start}-{end}: got '{cr}'"
                 )));
             }
         }
     }
+    if let Some(len) = download::content_length(resp.headers()) {
+        if len != expected {
+            return Err(Error::Protocol(format!(
+                "Content-Length mismatch for bytes={start}-{end}: expected {expected}, got {len}"
+            )));
+        }
+    }
 
-    let expected = end - start + 1;
     let mut written = 0u64;
     let outcome: Result<()> = async {
         while let Some(bytes) = resp.chunk().await? {
@@ -672,10 +755,37 @@ async fn fetch_range_direct(
 mod tests {
     use crate::protocol::{CONTROL_HASH_NAME, decode_rel_path, encode_rel_path};
 
+    use sha2::Digest as _;
+
+    use super::existing_file_matches;
+
     #[test]
     fn plain_manifest_and_path_encoding() {
         assert_eq!(CONTROL_HASH_NAME, "control.hash");
         let path = "pasta/arquivo com espaços.bin";
         assert_eq!(decode_rel_path(&encode_rel_path(path)).unwrap(), path);
+    }
+
+    #[tokio::test]
+    async fn existing_file_matches_only_exact_digest() {
+        let dir = std::env::temp_dir().join(format!("urr-existing-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.bin");
+        std::fs::write(&path, b"conteudo correto").unwrap();
+        let want = crate::download::hex(&sha2::Sha256::digest(b"conteudo correto"));
+
+        assert!(existing_file_matches(&path, &want).await);
+        assert!(!existing_file_matches(&path, &"0".repeat(64)).await);
+
+        // Mesmo tamanho, conteúdo diferente: ainda assim divergente.
+        let mut corrupted = b"conteudo correto".to_vec();
+        corrupted[0] ^= 0x01;
+        std::fs::write(&path, &corrupted).unwrap();
+        assert!(!existing_file_matches(&path, &want).await);
+
+        // Arquivo ausente ou ilegível: trata como "precisa sobrescrever".
+        assert!(!existing_file_matches(&dir.join("ausente.bin"), &want).await);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

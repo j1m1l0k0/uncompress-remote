@@ -124,6 +124,76 @@ async fn plain_http_server_and_client_roundtrip() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Arquivos divergentes no destino são sobrescritos a partir do servidor, sem
+/// interromper o processamento dos demais arquivos.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupted_existing_files_are_overwritten_without_failing() {
+    let root = temp_dir("overwrite");
+    let shared = root.join("shared");
+    let output = root.join("out");
+    let cache = root.join("cache");
+    fs::create_dir_all(shared.join("sub")).unwrap();
+    fs::create_dir_all(output.join("sub")).unwrap();
+
+    let small = b"arquivo pequeno\n";
+    let big: Vec<u8> = (0..(700 * 1024)).map(|i| (i % 251) as u8).collect();
+    fs::write(shared.join("a.txt"), small).unwrap();
+    fs::write(shared.join("sub/b.bin"), &big).unwrap();
+    fs::write(shared.join("empty.dat"), b"").unwrap();
+    generate_control_hash(&shared).unwrap();
+
+    // Destino com dois arquivos corrompidos (mesmo tamanho, bytes diferentes)
+    // e um arquivo válido que deve ser reaproveitado.
+    let mut bad_small = small.to_vec();
+    bad_small[0] ^= 0xFF;
+    fs::write(output.join("a.txt"), &bad_small).unwrap();
+    let mut bad_big = big.clone();
+    let mid = bad_big.len() / 2;
+    bad_big[mid] ^= 0xFF;
+    fs::write(output.join("sub/b.bin"), &bad_big).unwrap();
+    fs::write(output.join("empty.dat"), b"").unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/");
+    let (tx, rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve_on_listener(listener, shared.clone(), rx));
+
+    let result = download_and_extract(
+        &url,
+        &DownloadOptions {
+            cache_dir: cache,
+            quiet: true,
+            concurrency: 3,
+            ..Default::default()
+        },
+        &ExtractOptions {
+            output_dir: output.clone(),
+            overwrite: false,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.download.kind, TransferKind::Directory);
+    assert_eq!(result.report.files_extracted, 2);
+    assert_eq!(result.report.files_skipped, 1);
+    assert_eq!(fs::read(output.join("a.txt")).unwrap(), small);
+    assert_eq!(fs::read(output.join("sub/b.bin")).unwrap(), big);
+    assert_eq!(fs::read(output.join("empty.dat")).unwrap(), b"");
+
+    let _ = tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

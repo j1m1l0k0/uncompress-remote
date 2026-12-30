@@ -21,7 +21,7 @@ use unrar_remote::{
 #[command(name = "unrar-remote", version, about)]
 struct Cli {
     /// HTTP(S) URL of the RAR, TAR, TAR.GZ archive or private directory server
-    #[arg(required_unless_present = "serve")]
+    #[arg(required_unless_present_any = ["serve", "auto_update", "check_update"])]
     url: Option<String>,
 
     /// Directory where archive members are extracted
@@ -96,11 +96,74 @@ struct Cli {
     /// Recreate control.hash even if it already exists (with --serve)
     #[arg(long)]
     update_hash: bool,
+
+    /// Check the latest GitHub release and update the local executables
+    #[arg(long)]
+    auto_update: bool,
+
+    /// Only check the latest GitHub release, without updating
+    #[arg(long)]
+    check_update: bool,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            unrar_remote::autoupdate::cleanup_stale_backups(dir);
+        }
+    }
+    let update_timeout = Duration::from_secs(cli.timeout.max(5));
+    if cli.check_update {
+        return match unrar_remote::autoupdate::fetch_latest_release(update_timeout).await {
+            Ok(release) => {
+                let current = env!("CARGO_PKG_VERSION");
+                let newer = unrar_remote::autoupdate::version_is_newer(&release.tag_name, current);
+                eprintln!(
+                    "Versão atual: {current} | mais recente: {}",
+                    release.tag_name
+                );
+                if newer {
+                    eprintln!(
+                        "Nova versão disponível: {} (use --auto-update)",
+                        release.html_url.as_deref().unwrap_or(
+                            unrar_remote::autoupdate::RELEASES_PAGE
+                        )
+                    );
+                } else {
+                    eprintln!("Já está na versão mais recente.");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("erro ao consultar releases: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if cli.auto_update {
+        return match unrar_remote::autoupdate::auto_update(update_timeout).await {
+            Ok(report) if report.is_up_to_date() => {
+                eprintln!("Já está na versão mais recente ({}).", report.current);
+                ExitCode::SUCCESS
+            }
+            Ok(report) => {
+                eprintln!(
+                    "Atualizado de {} para {}: {}",
+                    report.current,
+                    report.latest,
+                    report.updated.join(", ")
+                );
+                eprintln!("Releases: {}", report.page);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("erro ao atualizar: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(folder) = &cli.serve {
         match run_server(folder, cli.port, cli.update_hash, cli.quiet).await {
             Ok(()) => return ExitCode::SUCCESS,

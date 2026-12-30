@@ -612,10 +612,18 @@ pub struct GuiApp {
     current_skipped: bool,
     tab: Tab,
     server: ServerState,
+    /// Consulta/autualização via releases do GitHub em andamento.
+    update_busy: bool,
+    update_rx: Option<Receiver<std::result::Result<unrar_remote::autoupdate::UpdateReport, String>>>,
 }
 
 impl GuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>, layout: InitialLayout) -> Self {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                unrar_remote::autoupdate::cleanup_stale_backups(dir);
+            }
+        }
         install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(layout.zoom);
         cc.egui_ctx.all_styles_mut(|style| {
@@ -648,6 +656,61 @@ impl GuiApp {
             current_size: 0,
             current_done: 0,
             current_skipped: false,
+            update_busy: false,
+            update_rx: None,
+        }
+    }
+
+    fn start_auto_update(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.status = "Verificando release mais recente no GitHub...".into();
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+                .and_then(|rt| {
+                    rt.block_on(unrar_remote::autoupdate::auto_update(Duration::from_secs(30)))
+                        .map_err(|e| e.to_string())
+                });
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_auto_update(&mut self) {
+        let Some(rx) = self.update_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(report)) => {
+                self.update_rx = None;
+                self.update_busy = false;
+                self.status = if report.is_up_to_date() {
+                    format!("Já está na versão mais recente ({}).", report.current)
+                } else {
+                    format!(
+                        "Atualizado para {}: {}",
+                        report.latest,
+                        report.updated.join(", ")
+                    )
+                };
+            }
+            Ok(Err(err)) => {
+                self.update_rx = None;
+                self.update_busy = false;
+                self.status = format!("Erro ao atualizar: {err}");
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                self.update_busy = false;
+                self.status = "Erro: verificador de atualização encerrou.".into();
+            }
         }
     }
 
@@ -1219,6 +1282,7 @@ impl GuiApp {
     }
 
     fn draw(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        self.poll_auto_update();
         let bg = ui.max_rect();
         let p = ui.painter().clone();
         let (w, h) = (bg.width(), bg.height());
@@ -1383,11 +1447,20 @@ impl GuiApp {
         let action_w = 96.0;
         let action_h = 30.0;
         let action_y = top + 192.0;
+        let update_rect = Rect::from_min_size(pos2(ix0, action_y), vec2(104.0, action_h));
         let extract_rect =
             Rect::from_min_size(pos2(ix1 - action_w, action_y), vec2(action_w, action_h));
         let cancel_rect = Rect::from_min_size(
             pos2(ix1 - 2.0 * action_w - 8.0, action_y),
             vec2(action_w, action_h),
+        );
+        let update_clicked = win95_button(
+            ui,
+            &p,
+            update_rect,
+            if self.update_busy { "Atualizando..." } else { "AutoUpdate" },
+            !running && !modal_open && !self.update_busy,
+            false,
         );
         let extract_clicked = win95_button(
             ui,
@@ -1399,6 +1472,9 @@ impl GuiApp {
         );
         let cancel_clicked =
             win95_button(ui, &p, cancel_rect, "Cancelar", running, false);
+        if update_clicked {
+            self.start_auto_update();
+        }
         if extract_clicked {
             self.start();
         }
@@ -2348,6 +2424,8 @@ mod tests {
             current_size: 0,
             current_done: 0,
             current_skipped: false,
+            update_busy: false,
+            update_rx: None,
         }
     }
 

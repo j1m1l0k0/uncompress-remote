@@ -7,6 +7,7 @@
 //! random access to the complete file and are decoded with the pure-Rust
 //! `unrar-rs` decoder as soon as the download finishes.
 
+pub mod autoupdate;
 pub mod control_hash;
 pub mod download;
 mod error;
