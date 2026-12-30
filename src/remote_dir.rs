@@ -524,7 +524,7 @@ async fn download_file_once(
                                 &url,
                                 &headers,
                                 chunk.start + done,
-                                chunk.end,
+                                chunk.end - 1,
                                 &file,
                                 observer,
                                 &progress,
