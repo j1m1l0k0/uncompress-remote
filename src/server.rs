@@ -280,15 +280,16 @@ async fn handle_request(
     folder: PathBuf,
     tracker: ServerTracker,
 ) -> std::result::Result<Response<RespBody>, Infallible> {
-    if req.method() != Method::GET {
+    let head_only = req.method() == Method::HEAD;
+    if !head_only && req.method() != Method::GET {
         return Ok(empty_response(StatusCode::METHOD_NOT_ALLOWED));
     }
     let path = req.uri().path();
     if path == "/" || path.is_empty() {
-        return Ok(handle_index(&folder).await);
+        return Ok(head_filter(handle_index(&folder).await, head_only));
     }
     if path == format!("/{CONTROL_HASH_NAME}") {
-        return Ok(handle_manifest(&folder).await);
+        return Ok(head_filter(handle_manifest(&folder).await, head_only));
     }
     let rel = match decode_rel_path(path).and_then(|s| safe_relative(&s)) {
         Ok(rel) => rel,
@@ -297,13 +298,24 @@ async fn handle_request(
     if ensure_no_symlink_components(&folder, &rel).is_err() {
         return Ok(empty_response(StatusCode::NOT_FOUND));
     }
-    Ok(handle_file(
-        &folder,
-        &rel,
-        req.headers().get(hyper::header::RANGE),
-        &tracker,
-    )
-    .await)
+    Ok(head_filter(
+        handle_file(
+            &folder,
+            &rel,
+            req.headers().get(hyper::header::RANGE),
+            if head_only { None } else { Some(&tracker) },
+        )
+        .await,
+        head_only,
+    ))
+}
+
+/// Para `HEAD`, mantém status e `Content-Length` mas envia corpo vazio.
+fn head_filter(mut resp: Response<RespBody>, head_only: bool) -> Response<RespBody> {
+    if head_only {
+        *resp.body_mut() = boxed_full(Bytes::new());
+    }
+    resp
 }
 
 fn escape_html(text: &str) -> String {
@@ -387,7 +399,7 @@ async fn handle_file(
     folder: &Path,
     rel: &Path,
     range: Option<&hyper::header::HeaderValue>,
-    tracker: &ServerTracker,
+    tracker: Option<&ServerTracker>,
 ) -> Response<RespBody> {
     let path = folder.join(rel);
     let meta = match tokio::fs::metadata(&path).await {
@@ -439,12 +451,16 @@ async fn handle_file(
     if partial {
         builder = builder.header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"));
     }
-    let id = if len > 0 {
-        tracker.begin(rel.display().to_string().replace('\\', "/"), start, end, total)
-    } else {
-        0
+    let id = match tracker {
+        Some(tracker) if len > 0 => {
+            tracker.begin(rel.display().to_string().replace('\\', "/"), start, end, total)
+        }
+        _ => 0,
     };
-    builder.body(boxed_file(file, len, tracker.clone(), id)).unwrap()
+    respond(
+        builder,
+        boxed_file(file, len, tracker.cloned().unwrap_or_default(), id),
+    )
 }
 
 #[cfg(test)]
