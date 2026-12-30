@@ -599,6 +599,29 @@ try {
             Write-Host ('[{0}/{1}] OK  {2}  ({3} em {4:N1}s)' -f $index, $entries.Count, $e.Path, (Format-Size $e.Size), $fileSw.Elapsed.TotalSeconds)
         }
     }
+
+    # Validação final: confere se todos os arquivos do remoto existem na pasta
+    # de destino e se o tamanho de cada um confere com o manifesto oficial.
+    Write-Host ''
+    Write-Host 'Validando todos os arquivos do destino contra o remoto...'
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($e in $entries) {
+        Assert-NotCancelled
+        $relative = $e.Path.Replace('/', [IO.Path]::DirectorySeparatorChar)
+        $target = Join-Path $Path $relative
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+            $failures.Add("AUSENTE: $($e.Path)")
+            continue
+        }
+        $localSize = (Get-Item -LiteralPath $target).Length
+        if ($localSize -ne $e.Size) {
+            $failures.Add("TAMANHO divergente: $($e.Path) (local $localSize, remoto $($e.Size))")
+        }
+    }
+    if ($failures.Count -gt 0) {
+        throw ("Validação final falhou:`n  " + ($failures -join "`n  "))
+    }
+    Write-Host "Validação final OK: $($entries.Count) arquivo(s) existem no destino e conferem em tamanho com o remoto."
 } catch {
     if ($script:cancelRequested) {
         Write-Host ''
