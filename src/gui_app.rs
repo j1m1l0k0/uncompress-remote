@@ -16,8 +16,8 @@ use std::{
 
 use tokio::sync::oneshot;
 use unrar_remote::{
-    ActiveDownload, HashReport, ManifestEntry, ServerTracker, load_or_generate_control_hash,
-    serve_with_tracker,
+    FileTransfer, HashReport, ManifestEntry, ServerTracker, load_or_generate_control_hash,
+    server::serve_on_listener_with_tracker,
 };
 
 use eframe::egui::{
@@ -257,6 +257,7 @@ enum ServerEvent {
 
 struct ServerState {
     folder: String,
+    port: String,
     entries: Vec<ManifestEntry>,
     status: String,
     hash_status: String,
@@ -272,6 +273,7 @@ impl ServerState {
     fn new() -> Self {
         Self {
             folder: String::new(),
+            port: "8080".into(),
             entries: Vec::new(),
             status: "Servidor parado.".into(),
             hash_status: "Nenhuma pasta selecionada.".into(),
@@ -376,9 +378,20 @@ fn send_hash_report(report: HashReport, regenerated: bool, tx: &Sender<ServerEve
     });
 }
 
-/// Carrega (ou gera, se ausente) `control.hash` e inicia o listener HTTP em `127.0.0.1:8080`.
+/// Interpreta a porta informada na GUI (`0` escolhe uma porta livre automaticamente).
+fn parse_server_port(raw: &str) -> std::result::Result<u16, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(8080);
+    }
+    raw.parse::<u16>()
+        .map_err(|_| "Erro: informe uma porta válida (0 a 65535).".into())
+}
+
+/// Carrega (ou gera, se ausente) `control.hash` e inicia o listener HTTP em `127.0.0.1:<porta>`.
 fn spawn_server_worker(
     folder: PathBuf,
+    port: u16,
     refresh: bool,
     tx: Sender<ServerEvent>,
     shutdown: oneshot::Receiver<()>,
@@ -407,12 +420,12 @@ fn spawn_server_worker(
             }
         };
         runtime.block_on(async move {
-            let bind = SocketAddr::from(([127, 0, 0, 1], 8080));
+            let bind = SocketAddr::from(([127, 0, 0, 1], port));
             let listener = match tokio::net::TcpListener::bind(bind).await {
                 Ok(l) => l,
                 Err(err) => {
                     let _ = tx.send(ServerEvent::Failed(format!(
-                        "Não foi possível ouvir em {bind} (porta 8080 ocupada?):\n{err}"
+                        "Não foi possível ouvir em {bind} (porta {port} ocupada?):\n{err}"
                     )));
                     return;
                 }
@@ -420,15 +433,7 @@ fn spawn_server_worker(
             if let Ok(addr) = listener.local_addr() {
                 let _ = tx.send(ServerEvent::Listening(addr));
             }
-            if let Err(err) = serve_with_tracker(
-                unrar_remote::ServerOptions {
-                    bind,
-                    folder,
-                },
-                shutdown,
-                tracker,
-            )
-            .await
+            if let Err(err) = serve_on_listener_with_tracker(listener, folder, shutdown, tracker).await
             {
                 let _ = tx.send(ServerEvent::Failed(format!("Servidor HTTP falhou:\n{err}")));
             } else {
@@ -466,9 +471,11 @@ fn spawn_worker(url: String, dest: PathBuf, tx: Sender<AppEvent>, cancel: Arc<At
         };
         runtime.block_on(async move {
             let started = Instant::now();
-            let cache_dir = std::env::temp_dir().join("unrar-remote-95-cache");
+            // Todo o trabalho temporário fica dentro da pasta de destino
+            // selecionada, nunca em %TMP% do Windows.
+            let cache_dir = dest.join(".unrar-remote-cache");
             let opts = DownloadOptions {
-                cache_dir,
+                cache_dir: cache_dir.clone(),
                 quiet: true,
                 ..DownloadOptions::default()
             };
@@ -499,6 +506,8 @@ fn spawn_worker(url: String, dest: PathBuf, tx: Sender<AppEvent>, cancel: Arc<At
             {
                 Ok(result) => {
                     let _ = result.download.cleanup(false);
+                    // Nada de temporários deixados na pasta escolhida após concluir.
+                    let _ = std::fs::remove_dir_all(&cache_dir);
                     let _ = tx.send(AppEvent::DownloadDone {
                         chunks: result.download.chunks,
                         reused: result.download.reused_chunks,
@@ -678,7 +687,7 @@ impl GuiApp {
         match (self.phase, self.download_total.filter(|t| *t > 0)) {
             (Phase::Done, Some(total)) => format!(
                 "Concluído: {} de {} (100%)",
-                human_bytes(total),
+                human_bytes(self.downloaded.min(total)),
                 human_bytes(total)
             ),
             (Phase::Done, None) => format!("Concluído: {} (100%)", human_bytes(self.downloaded)),
@@ -804,6 +813,13 @@ impl GuiApp {
         if self.server.running || self.server.busy {
             return;
         }
+        let port = match parse_server_port(&self.server.port) {
+            Ok(port) => port,
+            Err(message) => {
+                self.server.status = message;
+                return;
+            }
+        };
         if folder.as_os_str().is_empty() || !folder.is_dir() {
             self.server.status = "Erro: selecione uma pasta válida para compartilhar.".into();
             return;
@@ -815,7 +831,14 @@ impl GuiApp {
         self.server.events_tx = Some(tx.clone());
         self.server.rx = Some(rx);
         self.server.shutdown = Some(shutdown);
-        spawn_server_worker(folder, false, tx, shutdown_rx, self.server.tracker.clone());
+        spawn_server_worker(
+            folder,
+            port,
+            false,
+            tx,
+            shutdown_rx,
+            self.server.tracker.clone(),
+        );
     }
 
     fn stop_server(&mut self) {
@@ -900,6 +923,7 @@ impl GuiApp {
             ServerEvent::Listening(addr) => {
                 self.server.running = true;
                 self.server.busy = false;
+                self.server.port = addr.port().to_string();
                 self.server.status = format!("Ouvindo em http://{addr} (HTTP simples).");
             }
             ServerEvent::Failed(message) => {
@@ -1096,6 +1120,9 @@ impl GuiApp {
                     .rev()
                     .find(|row| row.index == index && row.state == RowState::Current)
                 {
+                    // O tamanho final correto é o efetivamente gravado (ou
+                    // ignorado), não o estimado pelo cabeçalho do arquivo.
+                    row.size = written;
                     row.state = if skipped {
                         RowState::Skipped
                     } else {
@@ -1104,16 +1131,8 @@ impl GuiApp {
                 }
                 if self.current_index == Some(index) {
                     self.current_skipped = skipped;
-                    if skipped {
-                        self.current_done = self.current_size;
-                    } else {
-                        self.current_done = self.current_done.max(written);
-                        if self.current_size > 0 {
-                            self.current_done = self.current_done.min(self.current_size);
-                        } else {
-                            self.current_size = written;
-                        }
-                    }
+                    self.current_size = written;
+                    self.current_done = written;
                 }
                 false
             }
@@ -1236,7 +1255,7 @@ impl GuiApp {
         p.text(
             pos2(left + 30.0, top + title_h * 0.5),
             Align2::LEFT_CENTER,
-            "UnRAR Remoto 95",
+            "Compressing Remote",
             FontId::proportional(16.0),
             WHITE,
         );
@@ -1539,20 +1558,39 @@ impl GuiApp {
         // ----- Servidor HTTP / Tunnel -----
         group_box(
             &p,
-            Rect::from_min_max(pos2(gx0, top + 170.0), pos2(gx1, top + 272.0)),
+            Rect::from_min_max(pos2(gx0, top + 170.0), pos2(gx1, top + 302.0)),
             "Listener HTTP • Cloudflare Tunnel",
         );
         p.text(
-            pos2(ix0, top + 188.0),
+            pos2(ix0, top + 186.0),
             Align2::LEFT_TOP,
             truncate_text(&p, &self.server.status, FontId::proportional(13.0), ix1 - ix0),
             FontId::proportional(13.0),
             if self.server.running { NAVY } else { BLACK },
         );
-        let mut tunnel_cmd = String::from("cloudflared tunnel --url http://127.0.0.1:8080");
+        p.text(
+            pos2(ix0, top + 219.0),
+            Align2::LEFT_CENTER,
+            "Porta TCP (0 = automática):",
+            FontId::proportional(13.0),
+            BLACK,
+        );
         win95_text_edit(
             ui,
-            Rect::from_min_max(pos2(ix0, top + 210.0), pos2(ix1 - 90.0, top + 238.0)),
+            Rect::from_min_max(pos2(ix1 - 90.0, top + 206.0), pos2(ix1, top + 232.0)),
+            &mut self.server.port,
+            "8080",
+            !self.server.busy && !self.server.running && !modal_open,
+        );
+        let port = if self.server.port.trim().is_empty() {
+            "8080"
+        } else {
+            self.server.port.trim()
+        };
+        let mut tunnel_cmd = format!("cloudflared tunnel --url http://127.0.0.1:{port}");
+        win95_text_edit(
+            ui,
+            Rect::from_min_max(pos2(ix0, top + 240.0), pos2(ix1 - 90.0, top + 268.0)),
             &mut tunnel_cmd,
             "",
             false,
@@ -1560,7 +1598,7 @@ impl GuiApp {
         if win95_button(
             ui,
             &p,
-            Rect::from_min_max(pos2(ix1 - 84.0, top + 210.0), pos2(ix1, top + 238.0)),
+            Rect::from_min_max(pos2(ix1 - 84.0, top + 240.0), pos2(ix1, top + 268.0)),
             "Copiar",
             true,
             false,
@@ -1569,7 +1607,7 @@ impl GuiApp {
             self.server.status = "Comando do Cloudflare Tunnel copiado.".into();
         }
         p.text(
-            pos2(ix0, top + 244.0),
+            pos2(ix0, top + 274.0),
             Align2::LEFT_TOP,
             "Rode o comando acima e cole a URL https na aba Download.",
             FontId::proportional(12.0),
@@ -1580,12 +1618,12 @@ impl GuiApp {
         // ----- Downloads em andamento (barra de progresso por requisição) -----
         group_box(
             &p,
-            Rect::from_min_max(pos2(gx0, top + 284.0), pos2(gx1, top + 424.0)),
+            Rect::from_min_max(pos2(gx0, top + 314.0), pos2(gx1, top + 454.0)),
             "Downloads em andamento",
         );
-        let active_rect = Rect::from_min_max(pos2(ix0, top + 300.0), pos2(ix1, top + 408.0));
+        let active_rect = Rect::from_min_max(pos2(ix0, top + 330.0), pos2(ix1, top + 438.0));
         bevel_sunken(&p, active_rect, WHITE);
-        let active = self.server.tracker.snapshot();
+        let active = self.server.tracker.file_progress();
         ui.scope_builder(egui::UiBuilder::new().max_rect(active_rect), |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("server_active_list")
@@ -1618,10 +1656,10 @@ impl GuiApp {
         // ----- Inventário do control.hash -----
         group_box(
             &p,
-            Rect::from_min_max(pos2(gx0, top + 436.0), pos2(gx1, top + h - 30.0)),
+            Rect::from_min_max(pos2(gx0, top + 466.0), pos2(gx1, top + h - 30.0)),
             "Arquivos no control.hash",
         );
-        let list_rect = Rect::from_min_max(pos2(ix0, top + 452.0), pos2(ix1, top + h - 40.0));
+        let list_rect = Rect::from_min_max(pos2(ix0, top + 482.0), pos2(ix1, top + h - 40.0));
         bevel_sunken(&p, list_rect, WHITE);
         let entries = &self.server.entries;
         ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
@@ -2115,23 +2153,23 @@ fn draw_progress_bar_row(
     draw_progress_blocks(p, bar_rect.shrink(3.0), progress);
 }
 
-fn draw_active_row(p: &Painter, rect: Rect, d: &ActiveDownload) {
-    let expected = d.expected();
-    let sent = d.sent.min(expected);
-    let fraction = if expected > 0 {
-        (sent as f64 / expected as f64).clamp(0.0, 1.0)
+fn draw_active_row(p: &Painter, rect: Rect, d: &FileTransfer) {
+    // Uma linha por arquivo, com o tamanho real do arquivo (não o de cada chunk).
+    let sent = d.sent.min(d.total);
+    let fraction = if d.total > 0 {
+        (sent as f64 / d.total as f64).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let label = if d.start > 0 || d.end.saturating_add(1) < d.total {
-        format!("{} [{}..{}]", d.path, d.start, d.end)
+    let label = if d.chunks > 1 {
+        format!("{} ({} chunks)", d.path, d.chunks)
     } else {
         d.path.clone()
     };
     let right = format!(
         "{} de {} ({:.0}%)",
         human_bytes(sent),
-        human_bytes(expected),
+        human_bytes(d.total),
         100.0 * fraction
     );
     let font = FontId::proportional(13.0);
@@ -2538,5 +2576,26 @@ mod tests {
         app.apply_server_event(ServerEvent::Listening(SocketAddr::from(([127, 0, 0, 1], 8080))));
         assert!(app.server.running);
         assert!(app.server.status.contains("8080"));
+    }
+
+    #[test]
+    fn custom_port_is_parsed_and_reported_by_listening_event() {
+        assert_eq!(parse_server_port(" 9090 "), Ok(9090));
+        assert_eq!(parse_server_port(""), Ok(8080));
+        assert_eq!(parse_server_port("0"), Ok(0));
+        assert!(parse_server_port("abc").is_err());
+        assert!(parse_server_port("70000").is_err());
+
+        let mut app = idle_app();
+        app.server.port = "9090".into();
+        app.apply_server_event(ServerEvent::Listening(SocketAddr::from(([127, 0, 0, 1], 9090))));
+        assert_eq!(app.server.port, "9090");
+        assert!(app.server.status.contains("9090"));
+
+        app.server.running = false;
+        app.server.port = "abc".into();
+        app.start_server();
+        assert!(!app.server.busy);
+        assert!(app.server.status.contains("porta válida"));
     }
 }

@@ -1,4 +1,4 @@
-//! Servidor HTTP local simples (127.0.0.1:8080) para o modo "Servidor" da GUI.
+//! Servidor HTTP local simples (127.0.0.1, porta configurável; padrão 8080) para o modo "Servidor" da GUI.
 //!
 //! Expõe a pasta como um servidor HTTP comum:
 //! - `GET /` → índice HTML dos arquivos listados em `control.hash`;
@@ -89,10 +89,38 @@ impl ActiveDownload {
 
 static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Registra transferências ativas para a GUI exibir progresso em tempo real.
+/// Progresso agregado de um arquivo servido (soma de todos os seus chunks).
+#[derive(Debug, Clone)]
+pub struct FileTransfer {
+    /// Caminho relativo do arquivo.
+    pub path: String,
+    /// Bytes já enviados ao cliente, somando chunks concluídos e ativos.
+    pub sent: u64,
+    /// Tamanho real do arquivo no disco.
+    pub total: u64,
+    /// Quantas requisições (chunks) estão ativas neste momento.
+    pub chunks: usize,
+}
+
+#[derive(Default)]
+struct FileTotals {
+    sent: u64,
+    total: u64,
+    order: usize,
+}
+
+#[derive(Default)]
+struct TrackerState {
+    active: HashMap<u64, ActiveDownload>,
+    files: HashMap<String, FileTotals>,
+    next_order: usize,
+}
+
+/// Registra transferências ativas e o total enviado por arquivo para a GUI/CLI
+/// exibirem progresso em tempo real com o tamanho real de cada arquivo.
 #[derive(Clone, Default)]
 pub struct ServerTracker {
-    inner: Arc<Mutex<HashMap<u64, ActiveDownload>>>,
+    inner: Arc<Mutex<TrackerState>>,
 }
 
 impl ServerTracker {
@@ -102,15 +130,61 @@ impl ServerTracker {
 
     /// Lista das transferências em andamento, ordenadas por início.
     pub fn snapshot(&self) -> Vec<ActiveDownload> {
-        let mut list: Vec<_> = self.inner.lock().unwrap().values().cloned().collect();
+        let state = self.inner.lock().unwrap();
+        let mut list: Vec<_> = state.active.values().cloned().collect();
         list.sort_by_key(|d| d.id);
         list
     }
 
+    /// Progresso agregado por arquivo: uma entrada por arquivo, com os bytes
+    /// enviados (incluindo chunks já concluídos) e o tamanho real do arquivo.
+    pub fn file_progress(&self) -> Vec<FileTransfer> {
+        let state = self.inner.lock().unwrap();
+        let mut chunks: HashMap<&str, usize> = HashMap::new();
+        for item in state.active.values() {
+            *chunks.entry(item.path.as_str()).or_insert(0) += 1;
+        }
+        let mut list: Vec<FileTransfer> = state
+            .files
+            .iter()
+            .filter(|(path, totals)| totals.sent > 0 || chunks.contains_key(path.as_str()))
+            .map(|(path, totals)| FileTransfer {
+                path: path.clone(),
+                sent: totals.sent.min(totals.total),
+                total: totals.total,
+                chunks: chunks.get(path.as_str()).copied().unwrap_or(0),
+            })
+            .collect();
+        // Arquivos com chunks ativos primeiro, depois na ordem em que apareceram.
+        list.sort_by_key(|item| (item.chunks == 0, state.files[&item.path].order));
+        list
+    }
+
     fn begin(&self, path: String, start: u64, end: u64, total: u64) -> u64 {
-        let mut map = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap();
         let id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
-        map.insert(
+        let fresh_file = !state.active.values().any(|d| d.path == path);
+        if fresh_file {
+            // Nova sessão de download deste arquivo: zera o acumulado anterior.
+            let order = state
+                .files
+                .get(&path)
+                .map_or(state.next_order, |totals| totals.order);
+            if state.files.get(&path).is_none() {
+                state.next_order += 1;
+            }
+            state.files.insert(
+                path.clone(),
+                FileTotals {
+                    sent: 0,
+                    total,
+                    order,
+                },
+            );
+        } else if let Some(totals) = state.files.get_mut(&path) {
+            totals.total = total;
+        }
+        state.active.insert(
             id,
             ActiveDownload {
                 id,
@@ -125,13 +199,21 @@ impl ServerTracker {
     }
 
     fn update(&self, id: u64, sent: u64) {
-        if let Some(item) = self.inner.lock().unwrap().get_mut(&id) {
+        let mut state = self.inner.lock().unwrap();
+        if let Some(item) = state.active.get_mut(&id) {
+            let delta = sent.saturating_sub(item.sent);
             item.sent = sent;
+            if delta > 0 {
+                let path = item.path.clone();
+                if let Some(totals) = state.files.get_mut(&path) {
+                    totals.sent = totals.sent.saturating_add(delta).min(totals.total);
+                }
+            }
         }
     }
 
     fn finish(&self, id: u64) {
-        self.inner.lock().unwrap().remove(&id);
+        self.inner.lock().unwrap().active.remove(&id);
     }
 }
 
@@ -474,5 +556,35 @@ mod tests {
         assert_eq!(parse_range("bytes=-10", 1000), Some((990, 999)));
         assert_eq!(parse_range("bytes=9999-", 1000), None);
         assert_eq!(parse_range("bytes=10-5", 1000), None);
+    }
+
+    #[test]
+    fn aggregates_chunks_into_real_file_size() {
+        let tracker = ServerTracker::new();
+        let total = 1_780_000_000;
+        let chunk = 28_000_000;
+        let id1 = tracker.begin("big.ttf".into(), 0, chunk - 1, total);
+        let id2 = tracker.begin("big.ttf".into(), chunk, chunk * 2 - 1, total);
+        tracker.update(id1, 9_000_000);
+        tracker.update(id2, 5_000_000);
+
+        let files = tracker.file_progress();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "big.ttf");
+        assert_eq!(files[0].chunks, 2);
+        assert_eq!(files[0].sent, 14_000_000);
+        assert_eq!(files[0].total, total);
+
+        tracker.finish(id1);
+        tracker.finish(id2);
+        let files = tracker.file_progress();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].chunks, 0);
+        assert_eq!(files[0].sent, 14_000_000);
+
+        // Um novo download do mesmo arquivo recomeça do zero.
+        let id3 = tracker.begin("big.ttf".into(), 0, chunk - 1, total);
+        tracker.update(id3, 1_000_000);
+        assert_eq!(tracker.file_progress()[0].sent, 1_000_000);
     }
 }

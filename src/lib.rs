@@ -33,5 +33,6 @@ pub use extract::{
 };
 pub use pipeline::{ExtractDownloadResult, download_and_extract};
 pub use server::{
-    ActiveDownload, ServerOptions, ServerTracker, serve, serve_on_listener, serve_with_tracker,
+    ActiveDownload, FileTransfer, ServerOptions, ServerTracker, serve, serve_on_listener,
+    serve_with_tracker,
 };

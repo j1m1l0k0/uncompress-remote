@@ -436,7 +436,7 @@ pub(crate) fn content_length(headers: &HeaderMap) -> Option<u64> {
 }
 
 /// Parses `Content-Range: bytes START-END/TOTAL` (`TOTAL` may be `*`).
-fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = value.trim().strip_prefix("bytes ")?.trim();
     let (span, total) = rest.split_once('/')?;
     let (start, end) = span.split_once('-')?;

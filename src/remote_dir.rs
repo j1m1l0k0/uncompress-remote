@@ -1,33 +1,36 @@
 //! Cliente do protocolo privado de pastas (`control.hash`).
 //!
-//! Quando a URL aponta para o modo servidor, o cliente lê o manifesto
-//! codificado, lista todos os arquivos e baixa cada um (com `Range`, retomada
-//! e verificação SHA-256), sem exigir RAR/TAR.
+//! Quando a URL aponta para o modo servidor, o cliente lê o manifesto,
+//! lista todos os arquivos e baixa cada um **diretamente na pasta de destino**
+//! (chunks paralelos gravados em offsets do próprio arquivo final), sem criar
+//! temporários em `%TMP%` nem duplicar o arquivo em cache.
 
 use std::{
     path::Path,
-    time::Duration,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use futures_util::{StreamExt, TryStreamExt};
 use reqwest::{
     Client, StatusCode, Url,
-    header::{HeaderMap, HeaderValue, RANGE},
+    header::{CONTENT_RANGE, HeaderMap, HeaderValue, RANGE},
 };
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::{
+    io::{AsyncSeekExt, AsyncWriteExt},
+    sync::Mutex,
+};
 
 use crate::{
     DownloadObserver, DownloadOptions, DownloadPlan, DownloadResult, Error, ExtractObserver,
     ExtractOptions, ExtractReport, ExtractedFile, Result, TransferKind,
     control_hash::{ManifestEntry, parse_control_hash},
     download::{
-        self, Chunk, auto_chunk_size, build_client, build_headers, hex, plan_chunks, sha256_file,
+        self, auto_chunk_size, build_client, build_headers, hex, plan_chunks, sha256_file,
         work_dir_for,
     },
     extract::{ensure_no_symlink_components, safe_relative},
@@ -72,7 +75,7 @@ fn file_endpoint(base: &Url, relative: &str) -> Result<Url> {
     endpoint(base, &encode_rel_path(relative))
 }
 
-/// Tenta o handshake privado. Devolve `Ok(None)` quando a URL não é do
+/// Tenta o handshake do modo servidor. Devolve `Ok(None)` quando a URL não é do
 /// modo servidor (para que o pipeline siga com RAR/TAR normalmente).
 pub async fn try_download_directory(
     url: &str,
@@ -89,10 +92,11 @@ pub async fn try_download_directory(
     let headers = build_headers(opts)?;
     let (entries, manifest_sha, plain) =
         match fetch_manifest(&client, &base, &headers, opts, dl_obs.as_ref()).await? {
-        Some(data) => data,
-        None => return Ok(None),
-    };
+            Some(data) => data,
+            None => return Ok(None),
+        };
 
+    // Apenas uma cópia do manifesto (sem chunks/assembled/temporários).
     let work_dir = work_dir_for(&opts.cache_dir, url);
     tokio::fs::create_dir_all(&work_dir).await?;
     let manifest_copy = work_dir.join(CONTROL_HASH_NAME);
@@ -143,7 +147,6 @@ pub async fn try_download_directory(
     let mut report = ExtractReport::default();
     let mut done_bytes = 0u64;
     let mut downloaded_bytes = 0u64;
-    let mut reused_chunks = 0usize;
     let mut ranges_supported = true;
 
     for (index, entry) in entries.iter().enumerate() {
@@ -162,29 +165,30 @@ pub async fn try_download_directory(
         tokio::fs::create_dir_all(parent).await?;
         ensure_no_symlink_components(&extract_opts.output_dir, &rel)?;
 
+        let mut force_overwrite = extract_opts.overwrite;
         if destination.exists() && !extract_opts.overwrite {
-            report.files_skipped += 1;
-            done_bytes = done_bytes.saturating_add(entry.size);
-            ex_obs.on_member_done(index, &entry.path, entry.size, true);
-            ex_obs.on_progress(done_bytes, total_bytes);
-            report.files.push(ExtractedFile {
-                name: entry.path.clone(),
-                path: Some(destination),
-                size: entry.size,
-                compressed_size: entry.size,
-                is_directory: false,
-                encrypted: false,
-                skipped: true,
-            });
-            continue;
+            // Só reaproveita um arquivo já presente se o SHA-256 bater com o manifesto.
+            if sha256_file(&destination).await? == entry.sha256 {
+                report.files_skipped += 1;
+                done_bytes = done_bytes.saturating_add(entry.size);
+                ex_obs.on_member_done(index, &entry.path, entry.size, true);
+                ex_obs.on_progress(done_bytes, total_bytes);
+                report.files.push(ExtractedFile {
+                    name: entry.path.clone(),
+                    path: Some(destination),
+                    size: entry.size,
+                    compressed_size: entry.size,
+                    is_directory: false,
+                    encrypted: false,
+                    skipped: true,
+                });
+                continue;
+            }
+            // Arquivo existente corrompido: substitui integralmente.
+            force_overwrite = true;
         }
 
         let file_url = file_endpoint(&base, &entry.path)?;
-        let file_work = work_dir
-            .join("files")
-            .join(&hex(&Sha256::digest(entry.path.as_bytes()))[..16]);
-        tokio::fs::create_dir_all(&file_work).await?;
-
         let observer = FileObserver {
             dl: dl_obs.as_ref(),
             ex: ex_obs.as_ref(),
@@ -193,20 +197,19 @@ pub async fn try_download_directory(
             total: total_bytes,
             file_size: entry.size,
         };
-        let file_result = download_file(
+        let network_bytes = match download_file_direct(
             &client,
             &file_url,
             &headers,
             opts,
             entry,
-            &manifest_hex,
-            &file_work,
+            &destination,
+            force_overwrite,
             &observer,
-            &mut reused_chunks,
             &mut ranges_supported,
         )
-        .await;
-        let network_bytes = match file_result {
+        .await
+        {
             Ok(bytes) => bytes,
             Err(err) => {
                 ex_obs.on_member_done(index, &entry.path, 0, false);
@@ -214,8 +217,6 @@ pub async fn try_download_directory(
             }
         };
         downloaded_bytes = downloaded_bytes.saturating_add(network_bytes);
-
-        install_file(&file_work.join("assembled"), &destination, extract_opts.overwrite).await?;
 
         done_bytes = done_bytes.saturating_add(entry.size);
         report.files_extracted += 1;
@@ -244,7 +245,7 @@ pub async fn try_download_directory(
             total_size: total_bytes,
             chunk_size: 0,
             chunks: total_chunks,
-            reused_chunks,
+            reused_chunks: 0,
             downloaded_bytes,
             ranges_supported,
             sha256: manifest_hex,
@@ -270,7 +271,7 @@ fn list_report(entries: &[ManifestEntry]) -> ExtractReport {
     report
 }
 
-///falha de conexão: espera o servidor voltar (até cancelamento).
+/// Falha de conexão: espera o servidor voltar (até cancelamento).
 fn should_wait_for_server(err: &Error) -> bool {
     err.is_retryable() && !matches!(err, Error::DigestMismatch { .. })
 }
@@ -287,7 +288,8 @@ async fn sleep_cancelable(observer: &dyn DownloadObserver, delay: Duration) -> b
         if now >= deadline {
             return false;
         }
-        tokio::time::sleep((deadline - now).min(Duration::from_millis(50))).await;
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
     }
 }
 
@@ -361,57 +363,22 @@ async fn probe_range(client: &Client, url: &str, headers: &HeaderMap, timeout: D
     )
 }
 
-/// Garante que `assembled` contenha exatamente os bytes de `entry`, baixando
-/// em chunks paralelos (arquivos grandes) ou em um GET único (pequenos).
+/// Baixa `entry` gravando direto em `destination` (sem cache nem arquivos
+/// temporários), com chunks paralelos escritos em seus offsets exatos.
 /// Devolve a quantidade de bytes transferidos pela rede nesta execução.
 #[allow(clippy::too_many_arguments)]
-async fn download_file(
+async fn download_file_direct(
     client: &Client,
     url: &Url,
     headers: &HeaderMap,
     opts: &DownloadOptions,
     entry: &ManifestEntry,
-    manifest_hex: &str,
-    work_dir: &Path,
+    destination: &Path,
+    overwrite: bool,
     observer: &FileObserver<'_>,
-    reused_chunks: &mut usize,
     ranges_supported: &mut bool,
 ) -> Result<u64> {
-    let chunks_dir = work_dir.join("chunks");
-    let assembled = work_dir.join("assembled");
-    let assembled_tmp = work_dir.join("assembled.tmp");
-    let meta_path = work_dir.join("plan.meta");
     let chunk_size = opts.chunk_size.unwrap_or_else(|| auto_chunk_size(entry.size));
-
-    let plan = format!(
-        "{}\n{}\n{}\n{}\n{}\n",
-        entry.path, entry.size, entry.sha256, manifest_hex, chunk_size
-    );
-    let cached_plan = tokio::fs::read_to_string(&meta_path).await.unwrap_or_default();
-    if cached_plan != plan {
-        let _ = tokio::fs::remove_dir_all(&chunks_dir).await;
-        let _ = tokio::fs::remove_file(&assembled).await;
-        tokio::fs::create_dir_all(&chunks_dir).await?;
-        tokio::fs::write(&meta_path, &plan).await?;
-    } else {
-        tokio::fs::create_dir_all(&chunks_dir).await?;
-    }
-
-    if entry.size == 0 {
-        tokio::fs::write(&assembled, b"").await?;
-        observer.on_progress(0, None);
-        return Ok(0);
-    }
-
-    // Arquivo já montado e íntegro no cache: nada a baixar.
-    if tokio::fs::metadata(&assembled).await.is_ok() {
-        if sha256_file(&assembled).await.ok().as_deref() == Some(&entry.sha256) {
-            observer.on_progress(entry.size, None);
-            return Ok(0);
-        }
-        let _ = tokio::fs::remove_file(&assembled).await;
-    }
-
     let use_chunks = entry.size > SMALL_FILE
         && *ranges_supported
         && probe_range(client, url.as_str(), headers, opts.timeout).await;
@@ -419,150 +386,155 @@ async fn download_file(
         *ranges_supported = false;
     }
 
-    let network_bytes = if !use_chunks {
-        fetch_single(
-            client,
-            url.as_str(),
-            headers,
-            opts,
-            entry,
-            &assembled_tmp,
-            observer,
-        )
-        .await?
-    } else {
-        let chunks = plan_chunks(entry.size, chunk_size)?;
-        let n_chunks = chunks.len();
-        let mut ready = vec![false; chunks.len()];
-        let mut pending = Vec::new();
-        for chunk in &chunks {
-            let final_path = download::chunk_file(&chunks_dir, chunk.index);
-            let tmp_path = download::chunk_tmp(&chunks_dir, chunk.index);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            match tokio::fs::metadata(&final_path).await {
-                Ok(meta) if meta.len() == chunk.len() => {
-                    ready[chunk.index] = true;
-                    *reused_chunks += 1;
-                }
-                Ok(_) => {
-                    let _ = tokio::fs::remove_file(&final_path).await;
-                    pending.push(*chunk);
-                }
-                Err(_) => pending.push(*chunk),
-            }
-        }
-        observer.on_progress(
-            chunks
-                .iter()
-                .zip(ready.iter())
-                .filter(|(_, r)| **r)
-                .map(|(c, _)| c.len())
-                .sum(),
-            None,
-        );
+    let outcome: Result<u64> = async {
+        // Arquivo final aberto diretamente na pasta selecionada: cada chunk
+        // escreve no seu intervalo, sem cópia intermediária nem %TMP%.
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(overwrite || !destination.exists())
+            .open(destination)
+            .await?;
+        file.set_len(entry.size).await?;
+        let file = Arc::new(Mutex::new(file));
 
-        let progress = Arc::new(AtomicU64::new(
-            chunks
-                .iter()
-                .zip(ready.iter())
-                .filter(|(_, r)| **r)
-                .map(|(c, _)| c.len())
-                .sum(),
-        ));
+        let progress = Arc::new(AtomicU64::new(0));
         let downloaded = Arc::new(AtomicU64::new(0));
-        if !pending.is_empty() {
-            let tasks = pending.into_iter().map(|chunk| {
-                let client = client.clone();
-                let url = url.to_string();
-                let headers = headers.clone();
-                let chunks_dir = chunks_dir.clone();
-                let progress = Arc::clone(&progress);
-                let downloaded = Arc::clone(&downloaded);
-                async move {
-                    let final_path = download::chunk_file(&chunks_dir, chunk.index);
-                    let tmp_path = download::chunk_tmp(&chunks_dir, chunk.index);
-                    let mut attempt = 0u32;
-                    loop {
-                        attempt += 1;
-                        if observer.is_cancelled() {
-                            return Err(Error::Cancelled);
-                        }
-                        match download::fetch_chunk(
-                            &client,
-                            &url,
-                            &headers,
-                            &chunk,
-                            &tmp_path,
-                            observer,
-                            &progress,
-                            entry.size,
-                        )
-                        .await
-                        {
-                            Ok(written) => {
-                                tokio::fs::rename(&tmp_path, &final_path).await?;
-                                downloaded.fetch_add(written, Ordering::Relaxed);
-                                return Ok::<(), Error>(());
+
+        let result: Result<()> = async {
+            if entry.size == 0 {
+                observer.on_progress(0, None);
+                return Ok(());
+            }
+            if !use_chunks {
+                fetch_single_direct(
+                    client,
+                    url.as_str(),
+                    headers,
+                    entry,
+                    &file,
+                    observer,
+                    &progress,
+                    &downloaded,
+                )
+                .await?;
+            } else {
+                let chunks = plan_chunks(entry.size, chunk_size)?;
+                let n_chunks = chunks.len();
+                let tasks = chunks.into_iter().map(|chunk| {
+                    let client = client.clone();
+                    let url = url.to_string();
+                    let headers = headers.clone();
+                    let file = Arc::clone(&file);
+                    let progress = Arc::clone(&progress);
+                    let downloaded = Arc::clone(&downloaded);
+                    async move {
+                        let mut attempt = 0u32;
+                        let mut done = 0u64;
+                        loop {
+                            attempt += 1;
+                            if observer.is_cancelled() {
+                                return Err(Error::Cancelled);
                             }
-                            Err(err) => {
-                                let _ = tokio::fs::remove_file(&tmp_path).await;
-                                if !should_wait_for_server(&err) {
-                                    return Err(err);
+                            match fetch_range_direct(
+                                &client,
+                                &url,
+                                &headers,
+                                chunk.start + done,
+                                chunk.end,
+                                &file,
+                                observer,
+                                &progress,
+                                entry.size,
+                            )
+                            .await
+                            {
+                                Ok(written) if written > 0 => {
+                                    done += written;
+                                    if done >= chunk.len() {
+                                        downloaded.fetch_add(done, Ordering::Relaxed);
+                                        return Ok::<(), Error>(());
+                                    }
                                 }
-                                observer.on_retry(&format!(
-                                    "aguardando servidor: '{}' chunk {}/{n_chunks}: {err}",
-                                    entry.path,
-                                    chunk.index + 1,
-                                ));
-                                if sleep_cancelable(observer, retry_backoff(attempt)).await {
-                                    return Err(Error::Cancelled);
+                                Ok(_) => {
+                                    return Err(Error::Protocol(format!(
+                                        "resposta vazia para '{}' chunk {}/{}",
+                                        entry.path,
+                                        chunk.index + 1,
+                                        n_chunks
+                                    )));
+                                }
+                                Err(err) => {
+                                    if !should_wait_for_server(&err) {
+                                        return Err(err);
+                                    }
+                                    observer.on_retry(&format!(
+                                        "aguardando servidor: '{}' chunk {}/{n_chunks}: {err}",
+                                        entry.path,
+                                        chunk.index + 1,
+                                    ));
+                                    if sleep_cancelable(observer, retry_backoff(attempt)).await {
+                                        return Err(Error::Cancelled);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            });
-            futures_util::stream::iter(tasks)
-                .buffer_unordered(opts.concurrency.max(1))
-                .try_collect::<Vec<()>>()
-                .await?;
+                });
+                futures_util::stream::iter(tasks)
+                    .buffer_unordered(opts.concurrency.max(1))
+                    .try_collect::<Vec<()>>()
+                    .await?;
+            }
+            let mut handle = file.lock().await;
+            handle.flush().await?;
+            handle.sync_all().await?;
+            Ok(())
         }
-        let network_bytes = downloaded.load(Ordering::Relaxed);
-        assemble_chunks(&assembled_tmp, &chunks_dir, &chunks).await?;
-        network_bytes
-    };
+        .await;
 
-    // Verificação de integridade antes de promover o arquivo.
-    let digest = sha256_file(&assembled_tmp).await?;
-    if digest != entry.sha256 {
-        let _ = tokio::fs::remove_file(&assembled_tmp).await;
-        let _ = tokio::fs::remove_dir_all(&chunks_dir).await;
-        return Err(Error::DigestMismatch {
-            expected: entry.sha256.clone(),
-            actual: digest,
-        });
+        if let Err(err) = result {
+            return Err(err);
+        }
+        let digest = sha256_file(destination).await?;
+        if digest != entry.sha256 {
+            return Err(Error::DigestMismatch {
+                expected: entry.sha256.clone(),
+                actual: digest,
+            });
+        }
+        observer.on_progress(entry.size, None);
+        Ok(downloaded.load(Ordering::Relaxed))
     }
-    tokio::fs::rename(&assembled_tmp, &assembled).await?;
-    observer.on_progress(entry.size, None);
-    Ok(network_bytes)
+    .await;
+
+    // Um download incompleto ou corrompido não deixa arquivo pela metade no destino.
+    if outcome.is_err() {
+        let _ = tokio::fs::remove_file(destination).await;
+    }
+    outcome
 }
 
-async fn fetch_single(
+type SharedFile = Arc<Mutex<tokio::fs::File>>;
+
+async fn fetch_single_direct(
     client: &Client,
     url: &str,
     headers: &HeaderMap,
-    _opts: &DownloadOptions,
     entry: &ManifestEntry,
-    tmp_path: &Path,
+    file: &SharedFile,
     observer: &FileObserver<'_>,
-) -> Result<u64> {
+    progress: &AtomicU64,
+    downloaded: &AtomicU64,
+) -> Result<()> {
     let mut attempt = 0u32;
+    let mut written = 0u64;
     loop {
         attempt += 1;
         if observer.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let outcome: Result<u64> = async {
+        let outcome: Result<()> = async {
             let mut resp = client.get(url).headers(headers.clone()).send().await?;
             if !resp.status().is_success() {
                 return Err(Error::HttpStatus {
@@ -570,9 +542,6 @@ async fn fetch_single(
                     url: url.to_string(),
                 });
             }
-            let mut file = tokio::fs::File::create(tmp_path).await?;
-            let mut hasher = Sha256::new();
-            let mut written = 0u64;
             while let Some(bytes) = resp.chunk().await? {
                 if observer.is_cancelled() {
                     return Err(Error::Cancelled);
@@ -584,32 +553,32 @@ async fn fetch_single(
                         entry.path
                     )));
                 }
-                file.write_all(&bytes).await?;
-                hasher.update(&bytes);
+                {
+                    let mut handle = file.lock().await;
+                    handle.seek(std::io::SeekFrom::Start(written)).await?;
+                    handle.write_all(&bytes).await?;
+                }
                 written += len;
-                observer.on_progress(written, None);
+                let done = progress.fetch_add(len, Ordering::Relaxed) + len;
+                observer.on_progress(done.min(entry.size), Some(entry.size));
             }
-            file.flush().await?;
-            if written != entry.size {
-                return Err(Error::Protocol(format!(
-                    "arquivo '{}' incompleto: {written} de {} bytes",
-                    entry.path, entry.size
-                )));
-            }
-            let digest = hex(&hasher.finalize());
-            if digest != entry.sha256 {
-                return Err(Error::DigestMismatch {
-                    expected: entry.sha256.clone(),
-                    actual: digest,
-                });
-            }
-            Ok(written)
+            Ok(())
         }
         .await;
         match outcome {
-            Ok(written) => return Ok(written),
+            Ok(()) => {
+                if written != entry.size {
+                    return Err(Error::Protocol(format!(
+                        "arquivo '{}' incompleto: {written} de {} bytes",
+                        entry.path, entry.size
+                    )));
+                }
+                downloaded.fetch_add(written, Ordering::Relaxed);
+                return Ok(());
+            }
             Err(err) => {
-                let _ = tokio::fs::remove_file(tmp_path).await;
+                progress.fetch_sub(written, Ordering::Relaxed);
+                written = 0;
                 if !should_wait_for_server(&err) {
                     return Err(err);
                 }
@@ -622,78 +591,86 @@ async fn fetch_single(
     }
 }
 
-async fn assemble_chunks(
-    tmp_path: &Path,
-    chunks_dir: &Path,
-    chunks: &[Chunk],
-) -> Result<()> {
-    let mut out = tokio::fs::File::create(tmp_path).await?;
-    for chunk in chunks {
-        let mut src = tokio::fs::File::open(download::chunk_file(chunks_dir, chunk.index)).await?;
-        let copied = tokio::io::copy(&mut src, &mut out).await?;
-        if copied != chunk.len() {
-            return Err(Error::Protocol(format!(
-                "chunk {} incompleto no cache",
-                chunk.index
-            )));
+async fn fetch_range_direct(
+    client: &Client,
+    url: &str,
+    headers: &HeaderMap,
+    start: u64,
+    end: u64,
+    file: &SharedFile,
+    observer: &FileObserver<'_>,
+    progress: &AtomicU64,
+    total: u64,
+) -> Result<u64> {
+    let mut request_headers = headers.clone();
+    request_headers.insert(
+        RANGE,
+        HeaderValue::from_str(&format!("bytes={start}-{end}"))
+            .map_err(|e| Error::InvalidOption(format!("invalid range header: {e}")))?,
+    );
+    let mut resp = client.get(url).headers(request_headers).send().await?;
+    let status = resp.status();
+    if status != StatusCode::PARTIAL_CONTENT {
+        return Err(if status.is_success() {
+            Error::Protocol(format!(
+                "server ignored Range for bytes={start}-{end} (HTTP {})",
+                status.as_u16()
+            ))
+        } else {
+            Error::HttpStatus {
+                status: status.as_u16(),
+                url: url.to_string(),
+            }
+        });
+    }
+    if let Some(cr) = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some((got_start, got_end, _)) = download::parse_content_range(cr) {
+            if got_start != start || got_end + 1 != end + 1 {
+                return Err(Error::Protocol(format!(
+                    "Content-Range mismatch for bytes={start}-{end}: got '{cr}'"
+                )));
+            }
         }
     }
-    out.flush().await?;
-    Ok(())
-}
 
-/// Copia o arquivo montado para um nome temporário aleatório no destino e faz
-/// rename atômico, sem colidir com nomes de arquivos do próprio pacote.
-async fn install_file(assembled: &Path, destination: &Path, overwrite: bool) -> Result<()> {
-    let parent = destination
-        .parent()
-        .ok_or_else(|| Error::UnsafePath(destination.display().to_string()))?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = parent.join(format!(
-        ".unrar-remote-dir-{}-{}-{}.tmp",
-        std::process::id(),
-        nonce,
-        rand_u16()
-    ));
-    let result: Result<()> = async {
-        let mut src = tokio::fs::File::open(assembled).await?;
-        let mut dst = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .await?;
-        tokio::io::copy(&mut src, &mut dst).await?;
-        dst.flush().await?;
-        dst.sync_all().await?;
-        drop(dst);
-        if destination.exists() {
-            if !overwrite {
-                return Ok(());
+    let expected = end - start + 1;
+    let mut written = 0u64;
+    let outcome: Result<()> = async {
+        while let Some(bytes) = resp.chunk().await? {
+            if observer.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            tokio::fs::remove_file(destination).await?;
+            let len = bytes.len() as u64;
+            if written + len > expected {
+                return Err(Error::Protocol(format!(
+                    "chunk bytes={start}-{end} is larger than the expected {expected} bytes"
+                )));
+            }
+            {
+                let mut handle = file.lock().await;
+                handle
+                    .seek(std::io::SeekFrom::Start(start + written))
+                    .await?;
+                handle.write_all(&bytes).await?;
+            }
+            written += len;
+            let done = progress.fetch_add(len, Ordering::Relaxed) + len;
+            observer.on_progress(done.min(total), Some(total));
         }
-        tokio::fs::rename(&tmp, destination).await?;
         Ok(())
     }
     .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
+    if outcome.is_err() {
+        // Bytes lidos numa tentativa falha não viram progresso visível.
+        progress.fetch_sub(written, Ordering::Relaxed);
+        return outcome.map(|_| 0);
     }
-    result
-}
-
-fn rand_u16() -> u16 {
-    use std::sync::atomic::AtomicU16;
-    static COUNTER: AtomicU16 = AtomicU16::new(0);
-    COUNTER.fetch_add(1, Ordering::Relaxed)
+    Ok(written)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::protocol::{CONTROL_HASH_NAME, encode_rel_path, decode_rel_path};
+    use crate::protocol::{CONTROL_HASH_NAME, decode_rel_path, encode_rel_path};
 
     #[test]
     fn plain_manifest_and_path_encoding() {

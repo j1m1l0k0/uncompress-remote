@@ -14,12 +14,12 @@ fn main() -> Result<(), eframe::Error> {
             .with_max_inner_size(layout.inner_size)
             .with_resizable(false)
             .with_decorations(false)
-            .with_title("UnRAR Remoto 95")
+            .with_title("Compressing Remote")
             .with_icon(Arc::new(gui_app::app_icon())),
         ..Default::default()
     };
     eframe::run_native(
-        "UnRAR Remoto 95",
+        "Compressing Remote",
         options,
         Box::new(move |cc| Ok(Box::new(gui_app::GuiApp::new(cc, layout)))),
     )
