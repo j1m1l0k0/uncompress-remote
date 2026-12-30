@@ -413,20 +413,35 @@ try {
         $verifyThis = $doVerify -and -not [string]::IsNullOrEmpty($e.Sha256)
 
         $existing = [int64]0
-        if (Test-Path -LiteralPath $target -PathType Leaf) {
+        $fileExists = Test-Path -LiteralPath $target -PathType Leaf
+        if ($fileExists) {
             $existing = (Get-Item -LiteralPath $target).Length
         }
-        if ($existing -gt $e.Size) { $existing = 0 } # maior que o declarado: recomeça
+        if ($fileExists -and $existing -gt $e.Size) {
+            # Maior que o declarado no manifesto: remove e recopia do zero.
+            Remove-Item -LiteralPath $target -Force
+            $fileExists = $false
+            $existing = 0
+        }
 
-        # Arquivo existente com o tamanho exato só é aceito se o SHA-256 bater.
-        $skip = ($existing -eq $e.Size)
-        if ($skip -and $verifyThis) {
-            if ((Get-FileSha256 $target $sha) -ne $e.Sha256) {
-                Write-Warning "SHA-256 divergente em $($e.Path) (já existente); baixando novamente."
+        # Qualquer arquivo já presente no destino só é reaproveitado se o
+        # SHA-256 bater com o hash oficial. Divergência => remove da pasta de
+        # destino e recopia integralmente da pasta de origem.
+        $skip = $false
+        if ($fileExists -and $verifyThis) {
+            $actual = ''
+            try { $actual = Get-FileSha256 $target $sha } catch { $actual = '' }
+            if ($actual -eq $e.Sha256) {
+                $skip = $true
+            } else {
+                Write-Warning "SHA-256 divergente em $($e.Path) (já existente); removendo do destino e recopiando da origem."
                 Remove-Item -LiteralPath $target -Force
-                $skip = $false
+                $fileExists = $false
                 $existing = 0
             }
+        } elseif ($fileExists) {
+            # Sem hash oficial disponível: só reaproveita tamanho idêntico.
+            $skip = ($existing -eq $e.Size)
         }
 
         if ($skip) {

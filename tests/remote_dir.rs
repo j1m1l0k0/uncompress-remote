@@ -142,15 +142,18 @@ async fn corrupted_existing_files_are_overwritten_without_failing() {
     fs::write(shared.join("empty.dat"), b"").unwrap();
     generate_control_hash(&shared).unwrap();
 
-    // Destino com dois arquivos corrompidos (mesmo tamanho, bytes diferentes)
-    // e um arquivo válido que deve ser reaproveitado.
-    let mut bad_small = small.to_vec();
-    bad_small[0] ^= 0xFF;
-    fs::write(output.join("a.txt"), &bad_small).unwrap();
+    // Destino com dois arquivos corrompidos (um com tamanho diferente, outro
+    // do mesmo tamanho e somente-leitura) e um arquivo válido que deve ser
+    // reaproveitado. Os divergentes precisam ser removidos e recopiados.
+    fs::write(output.join("a.txt"), b"conteudo errado e maior").unwrap();
     let mut bad_big = big.clone();
     let mid = bad_big.len() / 2;
     bad_big[mid] ^= 0xFF;
-    fs::write(output.join("sub/b.bin"), &bad_big).unwrap();
+    let big_dest = output.join("sub/b.bin");
+    fs::write(&big_dest, &bad_big).unwrap();
+    let mut perms = fs::metadata(&big_dest).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&big_dest, perms).unwrap();
     fs::write(output.join("empty.dat"), b"").unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -166,10 +166,13 @@ pub async fn try_download_directory(
         ensure_no_symlink_components(&extract_opts.output_dir, &rel)?;
 
         let mut force_overwrite = extract_opts.overwrite;
-        if tokio::fs::symlink_metadata(&destination).await.is_ok() && !extract_opts.overwrite {
-            // Só reaproveita um arquivo já presente se o SHA-256 bater com o manifesto.
-            // Divergência (ou arquivo ilegível) => sobrescreve, sem parar o processo.
-            if existing_file_matches(&destination, &entry.sha256).await {
+        if tokio::fs::symlink_metadata(&destination).await.is_ok() {
+            // Só reaproveita um arquivo já presente se o SHA-256 bater com o
+            // hash oficial do manifesto. Qualquer divergência (ou arquivo
+            // ilegível) => remove do destino e recopia integralmente da origem.
+            let matches_official = !extract_opts.overwrite
+                && existing_file_matches(&destination, &entry.sha256).await;
+            if matches_official {
                 report.files_skipped += 1;
                 done_bytes = done_bytes.saturating_add(entry.size);
                 ex_obs.on_member_done(index, &entry.path, entry.size, true);
@@ -185,7 +188,9 @@ pub async fn try_download_directory(
                 });
                 continue;
             }
-            // Arquivo existente corrompido: substitui integralmente.
+            // Remove a cópia divergente (inclusive somente-leitura) antes de
+            // copiar novamente o arquivo da pasta de origem.
+            remove_destination(&destination).await;
             force_overwrite = true;
         }
 
@@ -374,6 +379,19 @@ async fn existing_file_matches(destination: &Path, expected_sha: &str) -> bool {
     }
 }
 
+/// Remove o arquivo do destino, limpando antes o atributo somente-leitura
+/// (Windows) para que a cópia divergente possa ser substituída pela da origem.
+async fn remove_destination(path: &Path) {
+    if let Ok(meta) = tokio::fs::metadata(path).await {
+        if meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = tokio::fs::set_permissions(path, perms).await;
+        }
+    }
+    let _ = tokio::fs::remove_file(path).await;
+}
+
 /// Número máximo de tentativas limpas quando o conteúdo baixado não bate com
 /// o SHA-256 do manifesto (protege contra dados corrompidos em cache/rede sem
 /// abortar o processo na primeira divergência).
@@ -422,7 +440,7 @@ async fn download_file_direct(
                     entry.path,
                     attempt + 1
                 ));
-                let _ = tokio::fs::remove_file(destination).await;
+                remove_destination(destination).await;
                 last_err = Some(err);
             }
             Err(err) => return Err(err),
@@ -564,12 +582,12 @@ async fn download_file_once(
         let digest = match sha256_file(destination).await {
             Ok(digest) => digest,
             Err(err) => {
-                let _ = tokio::fs::remove_file(destination).await;
+                remove_destination(destination).await;
                 return Err(err.into());
             }
         };
         if !digest.eq_ignore_ascii_case(&entry.sha256) {
-            let _ = tokio::fs::remove_file(destination).await;
+            remove_destination(destination).await;
             return Err(Error::DigestMismatch {
                 expected: entry.sha256.clone(),
                 actual: digest,
@@ -582,7 +600,7 @@ async fn download_file_once(
 
     // Um download incompleto ou corrompido não deixa arquivo pela metade no destino.
     if outcome.is_err() {
-        let _ = tokio::fs::remove_file(destination).await;
+        remove_destination(destination).await;
     }
     outcome
 }
