@@ -1,0 +1,23 @@
+# Rust / Cargo build output
+/target/
+
+# Binários/zip gerados localmente (publicados pelo GitHub Action)
+/unrar-remote.exe
+/unrar-remote-cli.exe
+/unrar-remote.zip
+
+# Windows debug symbols, dumps and temporary files
+*.pdb
+*.dmp
+*.stackdump
+Thumbs.db
+desktop.ini
+
+# Local runtime cache / scratch files
+.unrar-remote-cache/
+*.tmp
+
+# Editor / IDE metadata
+.vscode/
+.idea/
+*.swp

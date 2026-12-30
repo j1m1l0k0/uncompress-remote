@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Create Windows ZIP archive
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'unrar-remote-release'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item 'target/release/unrar-remote.exe' $dist
+          Copy-Item 'target/release/unrar-remote-cli.exe' $dist
+          Compress-Archive -Path (Join-Path $dist '*') -DestinationPath 'unrar-remote-windows-x86_64.zip' -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            target/release/unrar-remote.exe
+            target/release/unrar-remote-cli.exe
+            unrar-remote-windows-x86_64.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

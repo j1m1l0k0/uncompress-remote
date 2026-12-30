@@ -1,0 +1,49 @@
+[package]
+name = "unrar-remote"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Download RAR and TAR archives over HTTP(S) in automatic parallel chunks and extract them (Windows 95 style GUI + CLI)."
+license = "MIT"
+default-run = "unrar-remote"
+
+[lib]
+name = "unrar_remote"
+path = "src/lib.rs"
+
+[[bin]]
+name = "unrar-remote"
+path = "src/main.rs"
+
+[[bin]]
+name = "unrar-remote-cli"
+path = "src/bin/unrar-remote-cli.rs"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+futures-util = "0.3"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rfd = { version = "0.18", default-features = false }
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "signal", "sync", "time"] }
+unrar-rs = { version = "0.16.15", default-features = false, features = ["crypto-rust"] }
+
+[dev-dependencies]
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
