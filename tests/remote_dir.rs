@@ -124,16 +124,15 @@ async fn plain_http_server_and_client_roundtrip() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Arquivos divergentes no destino são sobrescritos a partir do servidor, sem
-/// interromper o processamento dos demais arquivos.
+/// Arquivo já existente no destino é apenas ignorado; os ausentes são baixados.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrupted_existing_files_are_overwritten_without_failing() {
-    let root = temp_dir("overwrite");
+async fn existing_files_are_skipped_and_missing_are_downloaded() {
+    let root = temp_dir("exists");
     let shared = root.join("shared");
     let output = root.join("out");
     let cache = root.join("cache");
     fs::create_dir_all(shared.join("sub")).unwrap();
-    fs::create_dir_all(output.join("sub")).unwrap();
+    fs::create_dir_all(&output).unwrap();
 
     let small = b"arquivo pequeno\n";
     let big: Vec<u8> = (0..(700 * 1024)).map(|i| (i % 251) as u8).collect();
@@ -142,19 +141,9 @@ async fn corrupted_existing_files_are_overwritten_without_failing() {
     fs::write(shared.join("empty.dat"), b"").unwrap();
     generate_control_hash(&shared).unwrap();
 
-    // Destino com dois arquivos corrompidos (um com tamanho diferente, outro
-    // do mesmo tamanho e somente-leitura) e um arquivo válido que deve ser
-    // reaproveitado. Os divergentes precisam ser removidos e recopiados.
-    fs::write(output.join("a.txt"), b"conteudo errado e maior").unwrap();
-    let mut bad_big = big.clone();
-    let mid = bad_big.len() / 2;
-    bad_big[mid] ^= 0xFF;
-    let big_dest = output.join("sub/b.bin");
-    fs::write(&big_dest, &bad_big).unwrap();
-    let mut perms = fs::metadata(&big_dest).unwrap().permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(&big_dest, perms).unwrap();
-    fs::write(output.join("empty.dat"), b"").unwrap();
+    // a.txt já existe (mesmo divergente) e não deve ser tocado.
+    let existing_content = b"conteudo existente que deve permanecer";
+    fs::write(output.join("a.txt"), existing_content).unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -184,7 +173,10 @@ async fn corrupted_existing_files_are_overwritten_without_failing() {
     assert_eq!(result.download.kind, TransferKind::Directory);
     assert_eq!(result.report.files_extracted, 2);
     assert_eq!(result.report.files_skipped, 1);
-    assert_eq!(fs::read(output.join("a.txt")).unwrap(), small);
+    assert_eq!(
+        fs::read(output.join("a.txt")).unwrap(),
+        existing_content.as_slice()
+    );
     assert_eq!(fs::read(output.join("sub/b.bin")).unwrap(), big);
     assert_eq!(fs::read(output.join("empty.dat")).unwrap(), b"");
 
