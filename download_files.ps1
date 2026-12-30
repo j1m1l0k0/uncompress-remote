@@ -16,15 +16,14 @@ param(
     [string] $BaseUrl = 'https://flatfoot-superior-monday.ngrok-free.dev/',
     [int]    $ChunkMB = 0,      # 0 = automático (hardware + IOPS)
     [switch] $AutoChunk,        # força ajuste dinâmico mesmo com -ChunkMB
-    [switch] $Verify,           # mantido por compatibilidade: SHA-256 já é padrão
-    [switch] $NoVerify,         # desativa SHA-256 (não recomendado)
+    [switch] $Verify,           # mantido por compatibilidade (sem verificação de hash)
+    [switch] $NoVerify,         # mantido por compatibilidade (sem verificação de hash)
     [Alias('Dest')]
     [string] $Path = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $BaseUrl = $BaseUrl.TrimEnd('/') + '/'
-$doVerify = -not $NoVerify
 # Evita a página de aviso do ngrok em túneis gratuitos.
 $ngrokHeaders = @{ 'ngrok-skip-browser-warning' = 'true' }
 
@@ -222,41 +221,6 @@ function Assert-NoReparsePoint([string] $root, [string] $rel) {
     }
 }
 
-# --- Hash incremental: prefixo retomado + bytes gravados nesta execução -----
-function Add-FilePrefixToHash([string] $target, [int64] $length, $hasher) {
-    [void]$hasher.GetHashAndReset() # reinicia o hash incremental
-    if ($length -le 0) { return }
-    $stream = [IO.FileStream]::new($target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-    try {
-        $buf = New-Object byte[] (1MB)
-        $remain = $length
-        while ($remain -gt 0) {
-            $want = [int][Math]::Min([int64]$buf.Length, $remain)
-            $n = $stream.Read($buf, 0, $want)
-            if ($n -le 0) { throw "Arquivo encurtou durante verificação: $target" }
-            $hasher.AppendData($buf, 0, $n)
-            $remain -= $n
-        }
-    } finally { $stream.Dispose() }
-}
-
-function Get-HasherHex($hasher) {
-    $final = $hasher.GetHashAndReset()
-    return ([BitConverter]::ToString($final).Replace('-', '').ToLowerInvariant())
-}
-
-function Get-FileSha256([string] $target, $hasher) {
-    [void]$hasher.GetHashAndReset()
-    $stream = [IO.File]::OpenRead($target)
-    try {
-        $buf = New-Object byte[] (1MB)
-        while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
-            $hasher.AppendData($buf, 0, $n)
-        }
-        return Get-HasherHex $hasher
-    } finally { $stream.Dispose() }
-}
-
 # --- Validação rigorosa da resposta Range (206) ------------------------------
 function Assert-RangeResponse($resp, [int64] $pos, [int64] $end, [int64] $size) {
     if ([int]$resp.StatusCode -ne 206) {
@@ -337,15 +301,7 @@ Write-Host ''
 $chunkLabel = if ($autoChunk) {
     'auto (adapta por IOPS) | {0} | {1} núcleos | {2} GiB RAM | link {3}' -f $hw.Media, $hw.Cores, $hw.RamGB, $hw.Link
 } else { 'fixo' }
-$integrityLabel = if (-not $doVerify) {
-    'DESATIVADA (-NoVerify)'
-} elseif ($hasManifestHashes) {
-    'SHA-256 obrigatório (control.hash) + Content-Range'
-} else {
-    'apenas tamanho/Range (servidor sem hashes)'
-}
-if (-not $doVerify) { Write-Warning 'Integridade SHA-256 desativada: arquivos corrompidos não serão detectados.' }
-if ($doVerify -and -not $hasManifestHashes) { Write-Warning 'Manifesto sem SHA-256: não é possível validar integridade criptográfica.' }
+$integrityLabel = 'existência/tamanho + Content-Range (sem verificação de hash)'
 
 Write-Host "Servidor: $BaseUrl"
 Write-Host "Destino : $Path"
@@ -366,9 +322,6 @@ $client = New-Object System.Net.Http.HttpClient -ArgumentList $handler
 $client.Timeout = [TimeSpan]::FromMinutes(10)
 [void]$client.DefaultRequestHeaders.TryAddWithoutValidation('ngrok-skip-browser-warning', 'true')
 
-$sha = if ($doVerify) {
-    [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
-} else { $null }
 $completedBytes = [int64]0
 $sessionBytes = [int64]0     # bytes realmente transferidos nesta execução (bandwidth)
 $filesDone = 0
@@ -413,7 +366,6 @@ try {
         }
         Assert-NoReparsePoint $Path $relative
         $url = $BaseUrl + (Encode-RelPath $e.Path)
-        $verifyThis = $doVerify -and -not [string]::IsNullOrEmpty($e.Sha256)
 
         $existing = [int64]0
         $fileExists = Test-Path -LiteralPath $target -PathType Leaf
@@ -427,25 +379,8 @@ try {
             $existing = 0
         }
 
-        # Qualquer arquivo já presente no destino só é reaproveitado se o
-        # SHA-256 bater com o hash oficial. Divergência => remove da pasta de
-        # destino e recopia integralmente da pasta de origem.
-        $skip = $false
-        if ($fileExists -and $verifyThis) {
-            $actual = ''
-            try { $actual = Get-FileSha256 $target $sha } catch { $actual = '' }
-            if ($actual -eq $e.Sha256) {
-                $skip = $true
-            } else {
-                Write-Warning "SHA-256 divergente em $($e.Path) (já existente); removendo do destino e recopiando da origem."
-                Remove-Item -LiteralPath $target -Force
-                $fileExists = $false
-                $existing = 0
-            }
-        } elseif ($fileExists) {
-            # Sem hash oficial disponível: só reaproveita tamanho idêntico.
-            $skip = ($existing -eq $e.Size)
-        }
+        # Compara apenas existência/tamanho com o remoto (sem verificação de hash).
+        $skip = ($fileExists -and $existing -eq $e.Size)
 
         if ($skip) {
             $completedBytes += $e.Size
@@ -458,19 +393,15 @@ try {
             continue
         }
 
-        $maxFileTries = if ($verifyThis) { 2 } else { 1 }
+        $maxFileTries = 1
         $fileOk = $false
         for ($fileTry = 1; $fileTry -le $maxFileTries -and -not $fileOk; $fileTry++) {
             if ($fileTry -gt 1) {
                 Assert-NotCancelled
-                Write-Warning "Recomeçando download limpo de $($e.Path) após divergência de SHA-256..."
                 if (Test-Path -LiteralPath $target -PathType Leaf) { Remove-Item -LiteralPath $target -Force }
                 $existing = 0
             }
 
-            # Hash incremental começa pelo prefixo em disco e continua com cada
-            # bloco gravado: detecta corrupção tanto no retomado quanto no novo.
-            if ($verifyThis) { Add-FilePrefixToHash $target $existing $sha }
             if ($existing -gt 0) {
                 Write-Host ('[{0}/{1}] RETOMANDO {2} ({3} / {4})' -f $index, $entries.Count, $e.Path, (Format-Size $existing), (Format-Size $e.Size))
             }
@@ -518,7 +449,6 @@ try {
                                     if ($read -le 0) { throw 'Conexão encerrada antes do fim do chunk' }
                                     $fs.Position = $offset
                                     $fs.Write($buffer, 0, $read)
-                                    if ($verifyThis) { $sha.AppendData($buffer, 0, $read) }
                                     $offset += $read
                                     $fileDone += $read
                                     $sessionBytes += $read
@@ -546,7 +476,6 @@ try {
                             $fs.Flush($false)
                             $fs.SetLength($pos)
                             $fs.Position = $pos
-                            if ($verifyThis) { Add-FilePrefixToHash $target $pos $sha }
                             Start-Sleep -Milliseconds ([Math]::Min(5000, 200 * [Math]::Pow(2, $attempt - 1)))
                         }
                     }
@@ -579,16 +508,6 @@ try {
             }
 
             Assert-NotCancelled
-            if ($verifyThis) {
-                $actual = Get-HasherHex $sha
-                if ($actual -ne $e.Sha256) {
-                    # Nunca deixa arquivo corrompido no destino: remove e tenta limpo uma vez.
-                    try { Remove-Item -LiteralPath $target -Force -ErrorAction Stop } catch {}
-                    if ($fileTry -ge $maxFileTries) { throw "SHA-256 inválido para $($e.Path); arquivo corrompido removido" }
-                    Write-Warning "SHA-256 inválido para $($e.Path); descartando arquivo e tentando novamente..."
-                    continue
-                }
-            }
             $fileOk = $true
             $completedBytes += $e.Size
             $filesDone++
@@ -634,7 +553,6 @@ try {
     Write-Progress -Id 1 -Activity 'Download' -Completed
     $client.Dispose()
     $handler.Dispose()
-    if ($null -ne $sha) { $sha.Dispose() }
     try { [Console]::CancelKeyPress -= $cancelHandler } catch {}
     $script:cts.Dispose()
 }
