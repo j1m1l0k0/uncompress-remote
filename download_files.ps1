@@ -13,7 +13,7 @@
   .\download_files.ps1 -BaseUrl 'http://127.0.0.1:8080/' -Verify
 #>
 param(
-    [string] $BaseUrl = 'https://girls-headphones-stomach-accepting.trycloudflare.com/',
+    [string] $BaseUrl = 'https://pushing-similar-our-model.trycloudflare.com/',
     [int]    $ChunkMB = 0,      # 0 = automático (hardware + IOPS)
     [switch] $AutoChunk,        # força ajuste dinâmico mesmo com -ChunkMB
     [switch] $Verify,           # mantido por compatibilidade: SHA-256 já é padrão
