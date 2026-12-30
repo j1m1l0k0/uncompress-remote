@@ -25,6 +25,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $BaseUrl = $BaseUrl.TrimEnd('/') + '/'
 $doVerify = -not $NoVerify
+# Evita a página de aviso do ngrok em túneis gratuitos.
+$ngrokHeaders = @{ 'ngrok-skip-browser-warning' = 'true' }
 
 # --- Perfil de hardware para o tamanho inicial/limites do chunk ---------------
 function Get-HardwareChunkProfile {
@@ -285,7 +287,7 @@ function Assert-RangeResponse($resp, [int64] $pos, [int64] $end, [int64] $size) 
 # --- Lista os arquivos (control.hash é a fonte autoritativa) -----------------
 function Get-Entries {
     try {
-        $plain = (Invoke-WebRequest -Uri ($BaseUrl + 'control.hash') -UseBasicParsing -TimeoutSec 30).Content
+        $plain = (Invoke-WebRequest -Uri ($BaseUrl + 'control.hash') -UseBasicParsing -Headers $ngrokHeaders -TimeoutSec 30).Content
         $list = @()
         $seen = New-Object 'System.Collections.Generic.HashSet[string]'
         foreach ($line in ($plain -split "`r?`n")) {
@@ -310,7 +312,7 @@ function Get-Entries {
 
     # Fallback: índice HTML de /
     $script:hasManifestHashes = $false
-    $html = (Invoke-WebRequest -Uri $BaseUrl -UseBasicParsing -TimeoutSec 30).Content
+    $html = (Invoke-WebRequest -Uri $BaseUrl -UseBasicParsing -Headers $ngrokHeaders -TimeoutSec 30).Content
     $list = @()
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($m in [regex]::Matches($html, '<li><a href="([^"]+)">[^<]*</a> \((\d+) bytes\)</li>')) {
@@ -362,6 +364,7 @@ $handler = New-Object System.Net.Http.HttpClientHandler
 $handler.AllowAutoRedirect = $true
 $client = New-Object System.Net.Http.HttpClient -ArgumentList $handler
 $client.Timeout = [TimeSpan]::FromMinutes(10)
+[void]$client.DefaultRequestHeaders.TryAddWithoutValidation('ngrok-skip-browser-warning', 'true')
 
 $sha = if ($doVerify) {
     [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
