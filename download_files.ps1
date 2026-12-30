@@ -13,7 +13,7 @@
   .\download_files.ps1 -BaseUrl 'http://127.0.0.1:8080/' -Verify
 #>
 param(
-    [string] $BaseUrl = 'https://pushing-similar-our-model.trycloudflare.com/',
+    [string] $BaseUrl = 'https://flatfoot-superior-monday.ngrok-free.dev/',
     [int]    $ChunkMB = 0,      # 0 = automático (hardware + IOPS)
     [switch] $AutoChunk,        # força ajuste dinâmico mesmo com -ChunkMB
     [switch] $Verify,           # mantido por compatibilidade: SHA-256 já é padrão
