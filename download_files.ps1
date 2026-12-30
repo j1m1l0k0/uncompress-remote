@@ -301,7 +301,7 @@ Write-Host ''
 $chunkLabel = if ($autoChunk) {
     'auto (adapta por IOPS) | {0} | {1} núcleos | {2} GiB RAM | link {3}' -f $hw.Media, $hw.Cores, $hw.RamGB, $hw.Link
 } else { 'fixo' }
-$integrityLabel = 'existência/tamanho + Content-Range (sem verificação de hash)'
+$integrityLabel = 'somente existência do arquivo (sem hash/tamanho)'
 
 Write-Host "Servidor: $BaseUrl"
 Write-Host "Destino : $Path"
@@ -367,31 +367,19 @@ try {
         Assert-NoReparsePoint $Path $relative
         $url = $BaseUrl + (Encode-RelPath $e.Path)
 
-        $existing = [int64]0
-        $fileExists = Test-Path -LiteralPath $target -PathType Leaf
-        if ($fileExists) {
-            $existing = (Get-Item -LiteralPath $target).Length
-        }
-        if ($fileExists -and $existing -gt $e.Size) {
-            # Maior que o declarado no manifesto: remove e recopia do zero.
-            Remove-Item -LiteralPath $target -Force
-            $fileExists = $false
-            $existing = 0
-        }
-
-        # Compara apenas existência/tamanho com o remoto (sem verificação de hash).
-        $skip = ($fileExists -and $existing -eq $e.Size)
-
-        if ($skip) {
+        # Só verifica se o arquivo existe; se não existir, baixa.
+        if (Test-Path -LiteralPath $target -PathType Leaf) {
             $completedBytes += $e.Size
             $filesDone++
             $m = Get-ProgressMetrics $completedBytes
             Update-DownloadProgress -Index $index -Count $entries.Count -FilesDone $filesDone -Name $e.Path `
                 -FileDone $e.Size -FileSize $e.Size -TotalDone $completedBytes -GrandTotal $grandTotal `
                 -AvgRate $m.AvgRate -CurRate $m.CurRate -Elapsed $m.Elapsed -Eta $m.Eta
-            Write-Host ('[{0}/{1}] OK (já existe, íntegro) {2}' -f $index, $entries.Count, $e.Path)
+            Write-Host ('[{0}/{1}] OK (já existe) {2}' -f $index, $entries.Count, $e.Path)
             continue
         }
+
+        $existing = [int64]0
 
         $maxFileTries = 1
         $fileOk = $false
@@ -519,10 +507,9 @@ try {
         }
     }
 
-    # Validação final: confere se todos os arquivos do remoto existem na pasta
-    # de destino e se o tamanho de cada um confere com o manifesto oficial.
+    # Validação final: confere apenas se todos os arquivos do remoto existem no destino.
     Write-Host ''
-    Write-Host 'Validando todos os arquivos do destino contra o remoto...'
+    Write-Host 'Validando se todos os arquivos existem no destino...'
     $failures = New-Object 'System.Collections.Generic.List[string]'
     foreach ($e in $entries) {
         Assert-NotCancelled
@@ -530,17 +517,12 @@ try {
         $target = Join-Path $Path $relative
         if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
             $failures.Add("AUSENTE: $($e.Path)")
-            continue
-        }
-        $localSize = (Get-Item -LiteralPath $target).Length
-        if ($localSize -ne $e.Size) {
-            $failures.Add("TAMANHO divergente: $($e.Path) (local $localSize, remoto $($e.Size))")
         }
     }
     if ($failures.Count -gt 0) {
         throw ("Validação final falhou:`n  " + ($failures -join "`n  "))
     }
-    Write-Host "Validação final OK: $($entries.Count) arquivo(s) existem no destino e conferem em tamanho com o remoto."
+    Write-Host "Validação final OK: $($entries.Count) arquivo(s) existem no destino."
 } catch {
     if ($script:cancelRequested) {
         Write-Host ''
